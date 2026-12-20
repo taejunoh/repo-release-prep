@@ -14,6 +14,8 @@ Rehearse a release or private handoff against a clean copy of your latest commit
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-556177" alt="MIT license"></a>
   <a href="#install"><img src="https://img.shields.io/badge/python-3.10%2B-326893" alt="Python 3.10+"></a>
   <a href="#limits-and-privacy"><img src="https://img.shields.io/badge/execution-local-28705b" alt="Local execution"></a>
+  <a href="https://repofinch.com/repos/taejunoh/repo-release-prep"><img src="https://img.shields.io/badge/RepoFinch-b43e0d" alt="RepoFinch"></a>
+  <a href="https://skills.sh/taejunoh/repo-release-prep/repo-release-prep"><img src="https://img.shields.io/badge/Skills.sh-383c49" alt="Skills.sh"></a>
 </p>
 
 <p align="center"><a href="#agent-support">Compare agent support</a> · <a href="#private-handoff">Private handoff</a> · <a href="#usage">Read results</a></p>
