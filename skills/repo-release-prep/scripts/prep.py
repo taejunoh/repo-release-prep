@@ -1,0 +1,380 @@
+"""Offline release rehearsal. Never run commands inferred from a repository."""
+
+import argparse
+import html
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+from urllib.parse import unquote, urlsplit
+
+
+def git(root, *args):
+    return sp.check_output(
+        ["git", "-C", root, *args],
+        stderr=sp.PIPE,
+        env={
+            "HOME": str(Path.home()),
+            "PATH": os.environ["PATH"],
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ALLOW_PROTOCOL": "file",
+        },
+    )
+
+
+def snapshot(repo, root):
+    rev = git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    entries = git(repo, "ls-tree", "-rz", "-l", rev)
+    total = 0
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        info, name = entry.split(b"\t", 1)
+        mode, kind, oid, size = info.split()
+        rel = Path(os.fsdecode(name))
+        if (
+            mode not in (b"100644", b"100755")
+            or rel.is_absolute()
+            or ".." in rel.parts
+            or ".git" in rel.parts
+        ):
+            raise ValueError(
+                "Snapshot needs manual review (symlink, submodule or unsafe path)"
+            )
+        total += int(size)
+        if total > 256 * 1024**2:
+            raise ValueError("Snapshot exceeds 256 MiB")
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as f:
+            f.write(git(repo, "cat-file", "blob", oid.decode()))
+        if mode == b"100755":
+            target.chmod(0o700)
+    return rev
+
+
+def inspect(root, private=False):
+    paths = {f.relative_to(root).as_posix() for f in root.rglob("*") if f.is_file()}
+    types = [
+        label
+        for label, markers in {
+            "Agent skill": ["SKILL.md"],
+            "Node": ["package.json"],
+            "Python": ["pyproject.toml", ".py"],
+            "Rust": ["Cargo.toml"],
+            "Go": ["go.mod"],
+            "Mobile": ["AndroidManifest.xml", ".xcodeproj/project.pbxproj"],
+            "Web": ["index.html", "next.config.js"],
+            "MCP": ["mcp.json", "server.json"],
+        }.items()
+        if any(path.endswith(tuple(markers)) for path in paths)
+    ]
+    issues = []
+    if not private and not any(
+        p.upper() in ("LICENSE", "LICENSE.MD", "LICENSE.TXT", "COPYING") for p in paths
+    ):
+        issues.append("Confirm distribution rights and add the project license.")
+    if any(
+        Path(p).name in (".env", "id_rsa", "id_ed25519", ".npmrc")
+        or p.endswith((".pem", ".p12", ".key", ".env.local"))
+        for p in paths
+    ):
+        issues.append("Review potentially sensitive tracked files before sharing.")
+    md = root / "README.md"
+    text = md.read_text(encoding="utf-8") if md.is_file() else ""
+    if not text.strip():
+        issues.append("Write a README with one reproducible example.")
+    if not re.search(
+        r"(?im)^#+ .*?(install|quick ?start|get started|setup|usage)", text
+    ):
+        issues.append("Give new users a first command.")
+    if not re.search(
+        r"(?im)^#+ .*?(demo|example|try it|results|usage)|!\[|<video", text
+    ):
+        issues.append("Show an example with the expected result.")
+    body = re.sub(r"(?ms)^```.*?^```[^\n]*|<!--.*?-->", "", text)
+    anchors = set(re.findall(r'(?:id|name)="([^"]+)"', body))
+    for title in re.findall(r"(?m)^#+\s+(.+)$", body):
+        anchors.add(re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-"))
+    local = remote = 0
+    for ref in set(re.findall(r'(?:\]\(|(?:src|href)=")([^"\s)]+)', body)):
+        link = urlsplit(html.unescape(ref))
+        if link.scheme or link.netloc:
+            remote += 1
+            continue
+        local += 1
+        if link.path:
+            dest = (root / unquote(link.path)).resolve()
+            if not dest.is_relative_to(root) or not dest.exists():
+                issues.append(
+                    "Check a missing or external local path."
+                    if private
+                    else "Check local path " + ref
+                )
+        elif unquote(link.fragment) not in anchors:
+            issues.append(
+                "Check a missing heading." if private else "Check heading " + ref
+            )
+    return dict(
+        types=types or ["Other"],
+        files=len(paths),
+        local_links=local,
+        external_unchecked=remote,
+        issues=sorted(set(issues)),
+        workflows=sorted(p for p in paths if p.startswith(".github/workflows/")),
+        media=sorted(p for p in paths if p.lower().endswith((".mp4", ".gif", ".webm"))),
+    )
+
+
+def run_checks(checks, root, out, private=False):
+    """Run only operator-supplied argv. This is a network guard, not an untrusted-code sandbox."""
+    home = root.parent / "home"
+    home.mkdir()
+    env = dict(
+        PATH=os.environ["PATH"],
+        HOME=str(home),
+        USERPROFILE=str(home),
+        TMPDIR=str(home),
+        TMP=str(home),
+        TEMP=str(home),
+        LANG="en_US.UTF-8",
+        PYTHONDONTWRITEBYTECODE="1",
+        DISABLE_TELEMETRY="1",
+        DO_NOT_TRACK="1",
+        NODE_DISABLE_COMPILE_CACHE="1",
+        npm_config_offline="true",
+        CI="1",
+        PIP_NO_INDEX="1",
+    )
+    guard = None
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
+        guard = [
+            "/usr/bin/sandbox-exec",
+            "-p",
+            "(version 1)(allow default)(deny network*)",
+        ]
+    elif sys.platform.startswith("linux") and shutil.which("unshare"):
+        guard = ["unshare", "-Urn", "--"]
+    results = {}
+    for key, argv in checks.items():
+        if not guard:
+            results[key] = "BLOCKED (no network guard)"
+            continue
+        with (
+            open(os.devnull, "wb") if private else (out / (key + ".log")).open("xb")
+        ) as log:
+            try:
+                proc = sp.run(
+                    guard + argv,
+                    env=env,
+                    cwd=root,
+                    stdin=sp.DEVNULL,
+                    stdout=log,
+                    stderr=sp.STDOUT,
+                    timeout=120,
+                )
+                results[key] = (
+                    "PASS"
+                    if not proc.returncode
+                    else f"FAILED (exit {proc.returncode})"
+                )
+            except (OSError, sp.TimeoutExpired) as exc:
+                results[key] = "BLOCKED (" + type(exc).__name__ + ")"
+    return results
+
+
+def candidate(original, name, data, out):
+    draft = (
+        original
+        or f"# {name}\n\n[Explain the first user outcome.]\n\n## Install\n\n[Add a reviewed setup command.]\n"
+    )
+    marker = "<!-- local-checks -->"
+    end = "<!-- /local-checks -->"
+    # Keep raw commands, paths and logs out of the public draft.
+    if (
+        draft.count(marker) == draft.count(end) == 1
+        and draft.index(marker) < draft.index(end)
+        and data["checks"]
+    ):
+        draft = (
+            draft[: draft.index(marker)] + draft[draft.index(end) + len(end) :].lstrip()
+        )
+    if data["checks"] and marker not in draft and end not in draft:
+        rows = [
+            marker,
+            "## Local checks",
+            "",
+            f"Snapshot `{data['commit'][:12]}`. Results reflect local command exit codes.",
+            "",
+            "| Check | Result |",
+            "| --- | --- |",
+        ]
+        for key, value in data["checks"].items():
+            if key == "tests" and value == "PASS":
+                log = (out / "tests.log").read_text(errors="replace")
+                found = re.search(r"^Ran (\d+) tests? in ", log, re.M)
+                if found:
+                    value += f" ({found[1]} tests run)"
+            rows.append(f"| {key} | {value} |")
+        rows += [end, "", ""]
+        pos = re.search(r"(?im)^## (?:license|contributing|development)\s*$", draft)
+        idx = pos.start() if pos else len(draft)
+        draft = draft[:idx].rstrip() + "\n\n" + "\n".join(rows) + draft[idx:]
+    (out / "README.candidate.md").write_text(draft, encoding="utf-8")
+    patch = difflib.unified_diff(
+        original.splitlines(True),
+        draft.splitlines(True),
+        fromfile="a/README.md" if original else "/dev/null",
+        tofile="b/README.md",
+    )
+    (out / "README.patch").write_text("".join(patch), encoding="utf-8")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("repo", type=Path)
+    p.add_argument("out", type=Path, help="New local directory outside the repository")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--private",
+        action="store_true",
+        help="Internal handoff. Only redacted summaries, no logs, patches or screenshots",
+    )
+    modes.add_argument("--preview", action="store_true")
+    p.add_argument(
+        "--check",
+        action="append",
+        default=[],
+        metavar="JSON",
+        help='Reviewed local argv, e.g. ["tests","python3","-B","-m","unittest"]',
+    )
+    args = p.parse_args()
+    if args.private:
+        import contextlib
+
+        # Git diagnostics and Python exceptions can contain project names or paths.
+        with open(os.devnull, "w") as sink, contextlib.redirect_stderr(sink):
+            try:
+                return prepare(args, p)
+            except (OSError, ValueError, RuntimeError, sp.SubprocessError):
+                print(
+                    "Private check incomplete. Check the Git root, snapshot and output location."
+                )
+                return 2
+    return prepare(args, p)
+
+
+def prepare(args, p):
+    repo, out = args.repo.resolve(), args.out.resolve()
+    if not repo.is_dir() or git(repo, "rev-parse", "--show-prefix").strip():
+        p.error("Choose the Git working tree root")
+    if out.is_relative_to(repo) or out.exists() or args.out.is_symlink():
+        p.error("Use a new directory outside the project")
+    checks = {}
+    for raw in args.check:
+        try:
+            cmd = json.loads(raw)
+        except ValueError:
+            p.error("Expected JSON argv for --check")
+        if (
+            not isinstance(cmd, list)
+            or len(cmd) < 2
+            or not all(isinstance(v, str) for v in cmd)
+            or not re.fullmatch("[a-z][a-z0-9-]{0,40}", cmd[0])
+            or cmd[0] in checks
+        ):
+            p.error("Each check needs a unique lowercase label and argv")
+        checks[cmd[0]] = cmd[1:]
+    out.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(dir=out) as work:
+        root = Path(work) / "source"
+        root.mkdir()
+        rev = snapshot(repo, root)
+        data = dict(commit=rev, **inspect(root, private=args.private))
+        if args.private:
+            for field in ("commit", "media", "workflows", "types"):
+                del data[field]
+            checks = {f"check-{i}": argv for i, argv in enumerate(checks.values(), 1)}
+        original = (
+            (root / "README.md").read_text(encoding="utf-8")
+            if (root / "README.md").exists()
+            else ""
+        )
+        # Preview the actual draft against pristine assets, even when tests edit files.
+        test_root = Path(work) / "run"
+        if checks:
+            shutil.copytree(root, test_root)
+        data["checks"] = (
+            run_checks(checks, test_root, out, args.private) if checks else {}
+        )
+        if not args.private:
+            candidate(original, repo.name, data, out)
+            shutil.copyfile(out / "README.candidate.md", root / "README.md")
+        data["preview"] = "NOT RUN"
+        if args.preview and (root / "README.md").is_file():
+            try:
+                from preview import render
+
+                errors = render(root, out)
+                data["issues"].extend(errors)
+                data["preview"] = "REVIEW" if errors else "PASS"
+            except Exception as exc:
+                data["preview"] = "BLOCKED (" + type(exc).__name__ + ")"
+                print("Preview unavailable:", str(exc)[:180], file=sys.stderr)
+    failed = any(v != "PASS" for v in data["checks"].values())
+    review = bool(data["issues"] or (args.preview and data["preview"] != "PASS"))
+    status = (
+        "CHECK FAILED"
+        if failed
+        else "REVIEW"
+        if review
+        else "CHECKS PASSED"
+        if checks
+        else "STATIC ONLY"
+    )
+    data["status"] = status
+    data["mode"] = "private" if args.private else "public"
+    (out / "report.json").write_text(json.dumps(data, indent=2) + "\n")
+    lines = [
+        "# Internal handoff" if args.private else "# " + repo.name,
+        "",
+        f"**{status}**"
+        if args.private
+        else f"**{status}** · `{rev[:12]}` · " + ", ".join(data["types"]),
+        "",
+        "## Evidence",
+        "",
+        f"- Local README targets inspected — {data['local_links']}",
+        f"- Remote references left unchecked — {data['external_unchecked']}",
+        "- Offline README preview — " + data["preview"],
+    ]
+    lines += [f"- {k} — {v}" for k, v in data["checks"].items()] or [
+        "- No project commands run"
+    ]
+    lines += ["", "## Review before sharing", ""]
+    lines += ["- " + i for i in data["issues"]]
+    if args.private:
+        lines += [
+            "- Only committed files were inspected. Check internal access and setup requirements.",
+            "- Checks are numbered in invocation order. Only exit status was retained.",
+        ]
+    else:
+        lines += [
+            "- Confirm installation, output, license terms and any unverifiable claims.",
+            "- Review captures and logs for sensitive content. Only committed files were inspected.",
+            "- No remote link, package registry, device or live agent validation is implied.",
+        ]
+    (out / "report.md").write_text("\n".join(lines) + "\n")
+    print(status, "Private summaries saved." if args.private else out / "report.md")
+    return 2 if failed else 1 if review else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

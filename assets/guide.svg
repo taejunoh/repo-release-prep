@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="169" height="40" viewBox="0 0 169 40">
+  <title>Documentation</title>
+  <rect x=".5" y=".5" width="168" height="39" rx="9" fill="#1c202c" stroke="#687288"/>
+  <path d="M9 5Q6 2 1 3v12q5-1 8 2 3-3 8-2V3Q12 2 9 5v12" transform="translate(14 11)" fill="none" stroke="#f5f7fc" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="40" y="25" fill="#f5f7fc" font-family="Arial, sans-serif" font-size="15" font-weight="bold">Documentation</text>
+</svg>

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Repo Release Prep"
+  short_description: "Check a public release or private handoff locally"
+  default_prompt: "Use $repo-release-prep to check this repository locally without publishing it."

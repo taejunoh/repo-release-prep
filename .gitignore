@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+.ruff_cache/
+.env*
+*.log
+work/
+outputs/
+report.md
+report.json
+README.patch
+README.candidate.md
