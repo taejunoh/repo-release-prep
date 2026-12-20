@@ -78,7 +78,9 @@ class GuardTests(unittest.TestCase):
             *check(
                 "read", "assert Path('ok').exists() and (Path.home()/'ok').exists()"
             ),
-            *check("escape", f"Path({str(outside)!r}).write_text('changed')"),
+            # Bubblewrap may provide a writable, empty /tmp at the same path.
+            # Try to modify the existing host file, never create a private copy.
+            *check("escape", f"Path({str(outside)!r}).open('r+').write('changed')"),
         )
         self.assertEqual(outside.read_text(), "untouched")
         self.assertEqual(proc.returncode, 2)
