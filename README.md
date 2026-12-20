@@ -59,11 +59,13 @@ Only `report.md` and `report.json` remain. They omit the project name, revision,
 
 ## Usage
 
-Try a public review on this checkout. The standard check reads committed HEAD and runs no project commands.
+Try a public review on this checkout. Use an installed Gitleaks v8 with the git subcommand for the public workflow. The static review runs no project commands.
 
 ```sh
-python3 -B skills/repo-release-prep/scripts/prep.py . "$TMPDIR/public-review"
+python3 -B skills/repo-release-prep/scripts/prep.py . "$TMPDIR/public-review" --scan-secrets
 ```
+
+The optional CLI flag `--scan-secrets` checks locally reachable Git history using built-in Gitleaks rules. It discards scanner output. A finding or unavailable scanner stops the run with only status reports and exit 1. Without this flag the scan reads `NOT RUN`. Private reviews can use the same gate. A clean result does not cover uncommitted changes or guarantee a safe release.
 
 Open `report.md` for findings. Compare `README.candidate.md` and `README.patch` with your original. When checks run, the draft includes a table of exit statuses. The helper never applies it.
 
@@ -81,11 +83,11 @@ An invocation error can also exit with 2. A missing report means the run was inc
 Supply an explicit argument list for each reviewed command. The following example runs this repository's tests in a disposable copy.
 
 ```sh
-python3 -B skills/repo-release-prep/scripts/prep.py . "$TMPDIR/test-review" \
+python3 -B skills/repo-release-prep/scripts/prep.py . "$TMPDIR/test-review" --scan-secrets \
   --check '["tests","python3","-B","-m","unittest","discover","-s","tests"]'
 ```
 
-Commands share a temporary home and working copy. A network guard uses sandbox-exec on macOS or unshare on Linux. Some hosts restrict these tools. Run tests directly in a trusted environment when the guard is unavailable. The guard does not isolate the filesystem. Never run untrusted code.
+Commands share a temporary home and working copy. Checks require macOS sandbox-exec or Linux Bubblewrap (bwrap) with namespace support. The guard blocks network access and restricts writes to disposable storage. Checks fail closed if the guard cannot run. Host files may still be readable. Never run untrusted code.
 
 ### Preview a public README
 
@@ -113,7 +115,7 @@ Each installation was checked against the source in a temporary home on macOS. W
 
 - The local scripts require no model API or paid service. Your agent may send context to its provider. Use the standalone private command when source must stay local.
 - The CLI generates a public draft unless you specify `--private`. Public logs, screenshots and drafts may contain sensitive information. No files are uploaded by the helper.
-- Only committed files are checked. Symlinks, submodules and snapshots over 256 MiB are rejected. Link and sensitive filename checks are heuristic. Review secrets, Git history, distribution rights and external links separately.
+- Only committed files are checked. Symlinks, submodules and snapshots over 256 MiB are rejected. Link and sensitive filename checks are heuristic. Review distribution rights and external links separately.
 
 ## Development
 

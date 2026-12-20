@@ -133,8 +133,108 @@ def inspect(root, private=False):
     )
 
 
+def secret_scan(repo, work):
+    """Ask an installed scanner for one status only. Never retain its output."""
+    scanner = shutil.which("gitleaks")
+    if not scanner:
+        return "UNAVAILABLE"
+    config = work / "defaults.toml"
+    config.write_text("[extend]\nuseDefault = true\n")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(work),
+        "TMPDIR": str(work),
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    try:
+        rc = sp.run(
+            [
+                scanner,
+                "git",
+                "--config",
+                str(config),
+                "--redact=100",
+                "--exit-code",
+                "23",
+                "--no-banner",
+                "--no-color",
+                "--ignore-gitleaks-allow",
+                "--gitleaks-ignore-path",
+                str(work),
+                "--log-opts=--all --no-ext-diff --no-textconv",
+                str(repo),
+            ],
+            cwd=work,
+            env=env,
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            timeout=120,
+        ).returncode
+    except (OSError, sp.TimeoutExpired):
+        return "UNAVAILABLE"
+    return {0: "NO FINDINGS", 23: "REVIEW"}.get(rc, "UNAVAILABLE")
+
+
+def check_guard(root, home):
+    """Provide disposable writable directories, never a network-only fallback."""
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
+        profile = """
+        (version 1)
+        (allow default)
+        (deny network*)
+        (deny file-write*)
+        (deny file-read-data (subpath "/Users") (subpath "/private/var/root"))
+        (allow file-read-data (subpath (param "PYRUNTIME")))
+        (allow file-read-data file-write* (subpath (param "RUN"))
+              (subpath (param "HOME")) (literal "/dev/null"))
+        """
+        return [
+            "/usr/bin/sandbox-exec",
+            "-D",
+            f"RUN={root}",
+            "-D",
+            f"HOME={home}",
+            "-D",
+            f"PYRUNTIME={Path.home() / '.local/share/uv/python'}",
+            "-p",
+            profile,
+        ]
+    if sys.platform == "linux" and (bwrap := shutil.which("bwrap")):
+        guard = [
+            bwrap,
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]
+        for path in ("/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"):
+            if Path(path).exists():
+                guard += ["--ro-bind", path, path]
+        return guard + [
+            "--bind",
+            str(root),
+            str(root),
+            "--bind",
+            str(home),
+            str(home),
+            "--chdir",
+            str(root),
+            "--",
+        ]
+    return None
+
+
 def run_checks(checks, root, out, private=False):
-    """Run only operator-supplied argv. This is a network guard, not an untrusted-code sandbox."""
+    """Run only operator-supplied argv. The guard is for trusted checks only."""
     home = root.parent / "home"
     home.mkdir()
     env = dict(
@@ -153,19 +253,11 @@ def run_checks(checks, root, out, private=False):
         CI="1",
         PIP_NO_INDEX="1",
     )
-    guard = None
-    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
-        guard = [
-            "/usr/bin/sandbox-exec",
-            "-p",
-            "(version 1)(allow default)(deny network*)",
-        ]
-    elif sys.platform.startswith("linux") and shutil.which("unshare"):
-        guard = ["unshare", "-Urn", "--"]
+    guard = check_guard(root, home)
     results = {}
     for key, argv in checks.items():
         if not guard:
-            results[key] = "BLOCKED (no network guard)"
+            results[key] = "BLOCKED (isolation unavailable)"
             continue
         with (
             open(os.devnull, "wb") if private else (out / (key + ".log")).open("xb")
@@ -255,6 +347,11 @@ def main():
         metavar="JSON",
         help='Reviewed local argv, e.g. ["tests","python3","-B","-m","unittest"]',
     )
+    p.add_argument(
+        "--scan-secrets",
+        action="store_true",
+        help="Require a local Gitleaks history check before preparing artifacts",
+    )
     args = p.parse_args()
     if args.private:
         import contextlib
@@ -294,10 +391,28 @@ def prepare(args, p):
         checks[cmd[0]] = cmd[1:]
     out.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(dir=out) as work:
+        scan = secret_scan(repo, Path(work)) if args.scan_secrets else "NOT RUN"
+        if scan in {"REVIEW", "UNAVAILABLE"}:
+            data = dict(
+                status="REVIEW",
+                secret_scan=scan,
+                checks={},
+                preview="NOT RUN",
+                mode="private" if args.private else "public",
+                issues=[
+                    "Scan needs local review. No artifacts or commands were produced."
+                ],
+            )
+            (out / "report.json").write_text(json.dumps(data, indent=2) + "\n")
+            (out / "report.md").write_text(
+                f"# REVIEW\n\nLocal history scan — {scan}. Checks and drafts skipped.\n"
+            )
+            print("REVIEW", scan)
+            return 1
         root = Path(work) / "source"
         root.mkdir()
         rev = snapshot(repo, root)
-        data = dict(commit=rev, **inspect(root, private=args.private))
+        data = dict(commit=rev, secret_scan=scan, **inspect(root, private=args.private))
         if args.private:
             for field in ("commit", "media", "workflows", "types"):
                 del data[field]
@@ -350,6 +465,7 @@ def prepare(args, p):
         else f"**{status}** · `{rev[:12]}` · " + ", ".join(data["types"]),
         "",
         "## Evidence",
+        "- Local Git history scan — " + scan,
         "",
         f"- Local README targets inspected — {data['local_links']}",
         f"- Remote references left unchecked — {data['external_unchecked']}",
