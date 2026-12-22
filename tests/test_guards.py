@@ -297,3 +297,180 @@ class SuppressionTests(unittest.TestCase):
     def test_shallow_clone_still_reports_visible_findings(self):
         self.leak()
         self.scan("REVIEW", self.clone("--depth=1"))
+
+    def rev(self, name="HEAD"):
+        out = subprocess.check_output(["git", "rev-parse", name], cwd=self.repo)
+        return out.decode().strip()
+
+    def fresh_repo(self, *args):
+        """Start again so that the token lands in the root commit."""
+        self.repo = self.base / "fresh"
+        self.repo.mkdir()
+        self.git("init", "-q", *args)
+        (self.repo / "README.md").write_text("## Usage\nHello\n")
+
+    def test_local_config_cannot_hide_findings(self):
+        self.fresh_repo()
+        self.leak()
+        attributes = self.base / "attributes"
+        attributes.write_text("* -diff\n")
+        for key, value in (
+            ("log.showRoot", "false"),
+            ("core.bigFileThreshold", "1"),
+            ("core.attributesFile", str(attributes)),
+            ("color.ui", "always"),
+            ("color.diff", "always"),
+        ):
+            with self.subTest(key):
+                self.git("config", key, value)
+                self.scan("REVIEW")
+                self.git("config", "--unset", key)
+
+    def test_info_attributes_cannot_hide_findings(self):
+        self.leak()
+        (self.repo / ".git/info").mkdir(exist_ok=True)
+        (self.repo / ".git/info/attributes").write_text("* -diff\n")
+        self.scan("REVIEW")
+
+    def test_replace_ref_cannot_hide_findings(self):
+        self.leak()
+        self.git("replace", self.rev("HEAD:old.txt"), self.rev("HEAD:README.md"))
+        self.scan("REVIEW")
+
+    def test_grafts_cannot_hide_history(self):
+        self.leak()
+        self.remove_leak()
+        (self.repo / ".git/info").mkdir(exist_ok=True)
+        (self.repo / ".git/info/grafts").write_text(self.rev() + "\n")
+        self.scan("REVIEW")
+
+    def test_commit_graph_cannot_hide_history(self):
+        self.leak()
+        self.remove_leak()
+        self.git("commit-graph", "write", "--reachable")
+        graph = self.repo / ".git/objects/info/commit-graph"
+        data = bytearray(graph.read_bytes())
+        # The chunk table follows an 8-byte header: 4-byte id, 8-byte offset.
+        table = {
+            bytes(data[i : i + 4]): int.from_bytes(data[i + 4 : i + 12], "big")
+            for i in range(8, 8 + 12 * data[6], 12)
+        }
+        oids = data[table[b"OIDL"] : table[b"CDAT"]]
+        row = oids.index(bytes.fromhex(self.rev())) // 20
+        # Each row is a tree id, two parent positions, then dates.
+        parent = table[b"CDAT"] + row * 36 + 20
+        data[parent : parent + 4] = (0x70000000).to_bytes(4, "big")  # no parent
+        graph.chmod(0o600)
+        graph.write_bytes(data)
+        visible = subprocess.check_output(["git", "log", "--format=%H"], cwd=self.repo)
+        self.assertEqual(visible.decode().split(), [self.rev()])
+        self.scan("REVIEW")
+
+    def test_broken_worktree_head_is_not_a_clean_scan(self):
+        linked = self.base / "linked"
+        self.git("worktree", "add", "-q", "--detach", str(linked))
+        main, self.repo = self.repo, linked
+        self.leak()
+        head = main / ".git/worktrees/linked/HEAD"
+        rev = head.read_text().strip()
+        self.repo = main
+        # A branch with this name must not stand in for the broken file.
+        self.git("branch", "worktrees/linked/HEAD")
+        for content in ("", rev[:20] + "\n", "ref: refs/heads/\n"):
+            with self.subTest(content=len(content)):
+                head.write_text(content)
+                self.scan("UNAVAILABLE")
+
+    def test_broken_ref_is_not_a_clean_scan(self):
+        self.git("checkout", "-qb", "side")
+        self.leak()
+        self.git("checkout", "-q", "-")
+        (self.repo / ".git/refs/heads/side").write_text("")
+        self.scan("UNAVAILABLE")
+
+    def test_unborn_and_dangling_refs_are_still_a_clean_scan(self):
+        self.git("worktree", "add", "-q", "--detach", str(self.base / "linked"))
+        head = self.repo / ".git/worktrees/linked/HEAD"
+        head.write_text("ref: refs/heads/unborn\n")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/x")
+        self.scan("NO FINDINGS")
+
+    def test_token_reachable_only_from_a_tag_or_stash(self):
+        self.leak()
+        self.git("tag", "-am", "test", "kept")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.scan("REVIEW")
+        self.git("tag", "-d", "kept")
+        self.scan("NO FINDINGS")
+        (self.repo / "README.md").write_text(self.fake + "\n")
+        self.git("stash", "-q")
+        self.scan("REVIEW")
+
+    def test_sha256_repository(self):
+        self.fresh_repo("--object-format=sha256")
+        self.commit()
+        self.scan("NO FINDINGS")
+        self.leak()
+        self.scan("REVIEW")
+
+    def test_git_warnings_cannot_hide_findings(self):
+        self.leak()
+        # Git warns about the missing directory on every run, yet succeeds.
+        info = self.repo / ".git/objects/info"
+        info.mkdir(exist_ok=True)
+        (info / "alternates").write_text(str(self.base / "gone") + "\n")
+        self.scan("REVIEW")
+
+    def test_harmless_git_warnings_are_still_a_clean_scan(self):
+        self.git("config", "core.fsyncObjectFiles", "true")
+        info = self.repo / ".git/objects/info"
+        info.mkdir(exist_ok=True)
+        (info / "alternates").write_text(str(self.base / "gone") + "\n")
+        self.scan("NO FINDINGS")
+
+    def test_worktree_metadata_outside_the_main_git_directory(self):
+        linked, moved = self.base / "linked", self.base / "moved"
+        self.git("worktree", "add", "-q", "--detach", str(linked))
+        main, self.repo = self.repo, linked
+        self.leak()
+        (main / ".git/worktrees/linked").rename(moved)
+        (moved / "commondir").write_text(str(main / ".git") + "\n")
+        (linked / ".git").write_text(f"gitdir: {moved}\n")
+        self.scan("REVIEW", linked)
+
+    def test_refs_git_skips_silently_are_not_a_clean_scan(self):
+        self.git("checkout", "-qb", "x/side")
+        self.leak()
+        self.git("checkout", "-q", "-")
+        folder = self.repo / ".git/refs/heads/x"
+        saved = self.base / "saved"
+
+        def lock(path):
+            mode = path.stat().st_mode
+            path.chmod(0)
+            return lambda: path.chmod(mode)
+
+        def dangle(path):
+            path.rename(saved)
+            path.symlink_to(self.base / "gone")
+            return lambda: (path.unlink(), saved.rename(path))
+
+        for damage in (lock, dangle):
+            for path in (folder, folder / "side"):
+                with self.subTest(damage=damage.__name__, path=path.name):
+                    restore = damage(path)
+                    try:
+                        self.scan("UNAVAILABLE")
+                    finally:
+                        restore()
+        self.scan("REVIEW")
+
+    def test_unsearchable_worktree_list_is_not_a_clean_scan(self):
+        linked = self.base / "linked"
+        self.git("worktree", "add", "-q", "--detach", str(linked))
+        main, self.repo = self.repo, linked
+        self.leak()
+        listing = main / ".git/worktrees"
+        self.addCleanup(listing.chmod, 0o755)
+        listing.chmod(0o444)
+        self.scan("UNAVAILABLE", main)
