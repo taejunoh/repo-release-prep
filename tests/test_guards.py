@@ -1,6 +1,7 @@
 """Exercise the real runner with harmless, disposable canaries."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import secrets
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parents[1] / "skills/repo-release-prep/scripts/prep.py"
@@ -93,8 +95,6 @@ class GuardTests(unittest.TestCase):
         self.assertNotEqual(checks["escape"], "PASS")
 
     def test_missing_scanner_stops_before_draft(self):
-        import os
-
         bindir = self.base / "bin"
         bindir.mkdir()
         (bindir / "git").symlink_to(shutil.which("git"))
@@ -243,6 +243,28 @@ class SuppressionTests(unittest.TestCase):
         copy = self.base / "copy"
         self.git("clone", "-q", *args, self.repo.as_uri(), str(copy))
         return copy
+
+    def test_git_wrapper_found_through_path(self):
+        wrapper = self.base / "wrapper" / "git"
+        wrapper.parent.mkdir()
+        # Finds the next git on PATH, as version manager wrappers do.
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f"echo >> '{self.base}/calls'\n"
+            f"[ $(wc -l < '{self.base}/calls') -lt 50 ] || exit 1\n"
+            f'PATH=$(printf %s "$PATH" | sed \'s#{wrapper.parent}:##\') exec git "$@"\n'
+        )
+        wrapper.chmod(0o700)
+        path = str(wrapper.parent) + os.pathsep + os.environ["PATH"]
+        with mock.patch.dict(os.environ, PATH=path):
+            self.scan("NO FINDINGS")
+
+    def test_output_path_that_would_split_path_is_rejected(self):
+        self.out = self.base / f"o{os.pathsep}ut"
+        proc = GuardTests.call(self, "--scan-secrets")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"without", proc.stderr)
+        self.assertFalse(self.out.exists())
 
     def test_missing_blob_is_not_a_clean_scan(self):
         self.leak()

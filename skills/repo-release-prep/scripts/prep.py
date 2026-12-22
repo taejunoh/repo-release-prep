@@ -156,7 +156,8 @@ def secret_scan(repo, work):
     shim.parent.mkdir()
     shim.write_text(
         "#!/bin/sh\n"
-        '"$PREP_GIT" "$@" || exit\n'
+        # Restore PATH so a git that is itself a wrapper cannot find this shim.
+        'PATH=$PREP_PATH "$PREP_GIT" "$@" || exit\n'
         # Gitleaks runs "git -C <target> log ...".
         '[ "$3" != log ] || : > "$PREP_LOG_OK"\n'
     )
@@ -167,6 +168,7 @@ def secret_scan(repo, work):
         "GIT_INDEX_FILE": str(work / "no-index"),
         "PATH": str(shim.parent) + os.pathsep + os.environ["PATH"],
         "PREP_GIT": os.path.abspath(shutil.which("git")),
+        "PREP_PATH": os.environ["PATH"],
         "PREP_LOG_OK": str(log_ok),
         "HOME": str(work),
         "TMPDIR": str(work),
@@ -406,6 +408,9 @@ def prepare(args, p):
         p.error("Choose the Git working tree root")
     if out.is_relative_to(repo) or out.exists() or args.out.is_symlink():
         p.error("Use a new directory outside the project")
+    if args.scan_secrets and os.pathsep in str(out):
+        # The scan puts a directory below this one on PATH.
+        p.error(f"Use an output path without {os.pathsep!r} for --scan-secrets")
     checks = {}
     for raw in args.check:
         try:
