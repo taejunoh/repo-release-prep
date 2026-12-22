@@ -220,3 +220,58 @@ class SuppressionTests(unittest.TestCase):
         after = self.tree()
         changed = {p for p in before | after if before.get(p) != after.get(p)}
         self.assertEqual(changed, set())
+
+    def remove_leak(self):
+        self.git("rm", "-q", "old.txt")
+        self.git("commit", "-qm", "remove")
+
+    def merge(self, resolution):
+        """Merge two conflicting branches and commit the given resolution."""
+        shared = self.repo / "shared.txt"
+        self.git("checkout", "-qb", "side")
+        shared.write_text("side\n")
+        self.commit()
+        self.git("checkout", "-q", "-")
+        shared.write_text("main\n")
+        self.commit()
+        self.git("merge", "-q", "--no-commit", "-s", "ours", "side")
+        shared.write_text(resolution + "\n")
+        self.commit()
+
+    def clone(self, *args):
+        self.git("config", "uploadpack.allowFilter", "true")
+        copy = self.base / "copy"
+        self.git("clone", "-q", *args, self.repo.as_uri(), str(copy))
+        return copy
+
+    def test_missing_blob_is_not_a_clean_scan(self):
+        self.leak()
+        blob = subprocess.check_output(
+            ["git", "rev-parse", "HEAD:old.txt"], cwd=self.repo, text=True
+        ).strip()
+        self.remove_leak()
+        (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.scan("UNAVAILABLE")
+
+    def test_partial_clone_is_not_a_clean_scan(self):
+        self.leak()
+        self.remove_leak()
+        self.scan("UNAVAILABLE", self.clone("--filter=blob:none"))
+
+    def test_token_added_only_by_a_merge(self):
+        self.fake = "ghp_" + secrets.token_hex(18)
+        self.merge(self.fake)
+        self.scan("REVIEW")
+
+    def test_clean_merge_has_no_findings(self):
+        self.merge("both")
+        self.scan("NO FINDINGS")
+
+    def test_shallow_clone_is_not_a_clean_scan(self):
+        self.leak()
+        self.remove_leak()
+        self.scan("UNAVAILABLE", self.clone("--depth=1"))
+
+    def test_shallow_clone_still_reports_visible_findings(self):
+        self.leak()
+        self.scan("REVIEW", self.clone("--depth=1"))

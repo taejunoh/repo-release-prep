@@ -147,11 +147,27 @@ def secret_scan(repo, work):
     empty = work / "empty"
     empty.mkdir()
     git_dir = git(repo, "rev-parse", "--absolute-git-dir")
+    # History below a shallow boundary is absent, so silence proves nothing.
+    complete = git(repo, "rev-parse", "--is-shallow-repository").strip() == b"false"
+    # Gitleaks exits 0 even when its git log dies partway, for example on a
+    # missing blob. Give it a git that leaves a marker only if log succeeds.
+    log_ok = work / "log-ok"
+    shim = work / "bin" / "git"
+    shim.parent.mkdir()
+    shim.write_text(
+        "#!/bin/sh\n"
+        '"$PREP_GIT" "$@" || exit\n'
+        # Gitleaks runs "git -C <target> log ...".
+        '[ "$3" != log ] || : > "$PREP_LOG_OK"\n'
+    )
+    shim.chmod(0o700)
     env = {
         "GIT_DIR": os.fsdecode(git_dir.removesuffix(b"\n")),
         "GIT_WORK_TREE": str(empty),
         "GIT_INDEX_FILE": str(work / "no-index"),
-        "PATH": os.environ["PATH"],
+        "PATH": str(shim.parent) + os.pathsep + os.environ["PATH"],
+        "PREP_GIT": os.path.abspath(shutil.which("git")),
+        "PREP_LOG_OK": str(log_ok),
         "HOME": str(work),
         "TMPDIR": str(work),
         "GIT_ALLOW_PROTOCOL": "file",
@@ -175,7 +191,10 @@ def secret_scan(repo, work):
                 "--ignore-gitleaks-allow",
                 "--gitleaks-ignore-path",
                 str(work),
-                "--log-opts=--all --no-ext-diff --no-textconv -O/dev/null",
+                # git log shows no diff for merges by default. Gitleaks cannot
+                # parse combined diffs, and remerge-diff writes to the target.
+                "--log-opts=--all --no-ext-diff --no-textconv -O/dev/null"
+                " --diff-merges=first-parent",
                 str(empty),
             ],
             cwd=work,
@@ -187,7 +206,9 @@ def secret_scan(repo, work):
         ).returncode
     except (OSError, sp.TimeoutExpired):
         return "UNAVAILABLE"
-    return {0: "NO FINDINGS", 23: "REVIEW"}.get(rc, "UNAVAILABLE")
+    if rc == 23:
+        return "REVIEW"
+    return "NO FINDINGS" if rc == 0 and complete and log_ok.exists() else "UNAVAILABLE"
 
 
 def check_guard(root, home):
