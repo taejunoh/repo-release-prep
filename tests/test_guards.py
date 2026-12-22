@@ -130,3 +130,93 @@ class GuardTests(unittest.TestCase):
             fake.encode(),
             proc.stdout + proc.stderr + b"".join(p.read_bytes() for p in files),
         )
+
+
+@unittest.skipUnless(shutil.which("gitleaks"), "optional Gitleaks")
+class SuppressionTests(unittest.TestCase):
+    """The scanned repository must not be able to silence its own findings."""
+
+    setUp, git, commit = GuardTests.setUp, GuardTests.git, GuardTests.commit
+
+    def leak(self, suffix=""):
+        """Commit a fake token and return the fingerprint Gitleaks gives it."""
+        self.fake = "ghp_" + secrets.token_hex(18)
+        (self.repo / "old.txt").write_text(self.fake + suffix + "\n")
+        self.commit()
+        rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo)
+        return rev.decode().strip() + ":old.txt:github-pat:1\n"
+
+    def scan(self, expected, repo=None):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                SCRIPT,
+                repo or self.repo,
+                self.out,
+                "--scan-secrets",
+            ],
+            capture_output=True,
+        )
+        files = [p for p in self.out.rglob("*") if p.is_file()]
+        saved = b"".join(p.read_bytes() for p in files)
+        report = json.loads((self.out / "report.json").read_text())
+        shutil.rmtree(self.out)
+        self.assertEqual(report["secret_scan"], expected)
+        if hasattr(self, "fake"):
+            leaked = self.fake.encode() in proc.stdout + proc.stderr + saved
+            self.assertFalse(leaked, "token value was disclosed")
+
+    def tree(self):
+        return {
+            p: (p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+            for p in self.base.rglob("*")
+        }
+
+    def test_clean_history_has_no_findings(self):
+        self.scan("NO FINDINGS")
+
+    def test_committed_ignore_file(self):
+        fingerprint = self.leak()
+        self.scan("REVIEW")
+        (self.repo / ".gitleaksignore").write_text(fingerprint)
+        self.commit()
+        self.scan("REVIEW")
+
+    def test_allow_everything_config(self):
+        self.leak()
+        (self.repo / ".gitleaks.toml").write_text(
+            "[extend]\nuseDefault = true\n[allowlist]\npaths = ['''.*''']\n"
+        )
+        self.commit()
+        self.scan("REVIEW")
+
+    def test_inline_allow_comment(self):
+        self.leak(" # gitleaks:allow")
+        self.scan("REVIEW")
+
+    def test_attributes_hiding_diffs(self):
+        (self.repo / ".gitattributes").write_text("* -diff\n")
+        self.leak()
+        self.scan("REVIEW")
+
+    def test_relative_order_file_does_not_stop_the_scan(self):
+        (self.repo / "order").write_text("*.txt\n")
+        self.leak()
+        self.git("config", "diff.orderFile", "order")
+        self.scan("REVIEW")
+
+    def test_linked_worktrees_keep_coverage_and_stay_untouched(self):
+        linked = self.base / "linked"
+        self.git("worktree", "add", "-q", "--detach", str(linked))
+        main, self.repo = self.repo, linked
+        # Only the linked worktree's detached HEAD reaches this commit.
+        fingerprint = self.leak()
+        for root in (main, linked):
+            (root / ".gitleaksignore").write_text(fingerprint)
+        before = self.tree()
+        self.scan("REVIEW", main)
+        self.scan("REVIEW", linked)
+        after = self.tree()
+        changed = {p for p in before | after if before.get(p) != after.get(p)}
+        self.assertEqual(changed, set())
