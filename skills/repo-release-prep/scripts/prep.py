@@ -140,12 +140,23 @@ def secret_scan(repo, work):
         return "UNAVAILABLE"
     config = work / "defaults.toml"
     config.write_text("[extend]\nuseDefault = true\n")
+    # Gitleaks always reads .gitleaksignore from its target, and Git reads
+    # .gitattributes from the working tree or index. Point both at an empty
+    # directory while Git reads history in place. A mirror clone would miss
+    # commits that only a linked worktree's detached HEAD reaches.
+    empty = work / "empty"
+    empty.mkdir()
+    git_dir = git(repo, "rev-parse", "--absolute-git-dir")
     env = {
+        "GIT_DIR": os.fsdecode(git_dir.removesuffix(b"\n")),
+        "GIT_WORK_TREE": str(empty),
+        "GIT_INDEX_FILE": str(work / "no-index"),
         "PATH": os.environ["PATH"],
         "HOME": str(work),
         "TMPDIR": str(work),
         "GIT_ALLOW_PROTOCOL": "file",
         "GIT_NO_LAZY_FETCH": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
     }
@@ -164,8 +175,8 @@ def secret_scan(repo, work):
                 "--ignore-gitleaks-allow",
                 "--gitleaks-ignore-path",
                 str(work),
-                "--log-opts=--all --no-ext-diff --no-textconv",
-                str(repo),
+                "--log-opts=--all --no-ext-diff --no-textconv -O/dev/null",
+                str(empty),
             ],
             cwd=work,
             env=env,
