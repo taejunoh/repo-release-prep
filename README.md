@@ -65,7 +65,9 @@ Try a public review on this checkout. Use an installed Gitleaks v8 with the git 
 python3 -B skills/repo-release-prep/scripts/prep.py . "$TMPDIR/public-review" --scan-secrets
 ```
 
-The optional CLI flag `--scan-secrets` checks locally reachable Git history using built-in Gitleaks rules. It discards scanner output. A finding or unavailable scanner stops the run with only status reports and exit 1. Without this flag the scan reads `NOT RUN`. Private reviews can use the same gate. A clean result does not cover uncommitted changes or guarantee a safe release.
+The optional CLI flag `--scan-secrets` checks locally reachable Git history using built-in Gitleaks rules. It discards scanner output. A finding or incomplete scan stops the run with only status reports and exit 1. Without this flag the scan reads `NOT RUN`. Private reviews can use the same gate. A clean result does not cover uncommitted changes or guarantee a safe release.
+
+The scan reads `UNAVAILABLE` when it cannot vouch for the whole history. Causes include a missing scanner, a Git error, a timeout after 120 seconds, a partial clone with missing files, or a shallow clone with no findings in its visible commits. For a shallow clone, run `git fetch --unshallow` first. In GitHub Actions, set `fetch-depth: 0` on the checkout step. Merge commits are compared with their first parent, which requires Git 2.31 or later.
 
 Open `report.md` for findings. Compare `README.candidate.md` and `README.patch` with your original. When checks run, the draft includes a table of exit statuses. The helper never applies it.
 

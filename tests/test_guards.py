@@ -1,6 +1,7 @@
 """Exercise the real runner with harmless, disposable canaries."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import secrets
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parents[1] / "skills/repo-release-prep/scripts/prep.py"
@@ -93,8 +95,6 @@ class GuardTests(unittest.TestCase):
         self.assertNotEqual(checks["escape"], "PASS")
 
     def test_missing_scanner_stops_before_draft(self):
-        import os
-
         bindir = self.base / "bin"
         bindir.mkdir()
         (bindir / "git").symlink_to(shutil.which("git"))
@@ -220,3 +220,80 @@ class SuppressionTests(unittest.TestCase):
         after = self.tree()
         changed = {p for p in before | after if before.get(p) != after.get(p)}
         self.assertEqual(changed, set())
+
+    def remove_leak(self):
+        self.git("rm", "-q", "old.txt")
+        self.git("commit", "-qm", "remove")
+
+    def merge(self, resolution):
+        """Merge two conflicting branches and commit the given resolution."""
+        shared = self.repo / "shared.txt"
+        self.git("checkout", "-qb", "side")
+        shared.write_text("side\n")
+        self.commit()
+        self.git("checkout", "-q", "-")
+        shared.write_text("main\n")
+        self.commit()
+        self.git("merge", "-q", "--no-commit", "-s", "ours", "side")
+        shared.write_text(resolution + "\n")
+        self.commit()
+
+    def clone(self, *args):
+        self.git("config", "uploadpack.allowFilter", "true")
+        copy = self.base / "copy"
+        self.git("clone", "-q", *args, self.repo.as_uri(), str(copy))
+        return copy
+
+    def test_git_wrapper_found_through_path(self):
+        wrapper = self.base / "wrapper" / "git"
+        wrapper.parent.mkdir()
+        # Finds the next git on PATH, as version manager wrappers do.
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f"echo >> '{self.base}/calls'\n"
+            f"[ $(wc -l < '{self.base}/calls') -lt 50 ] || exit 1\n"
+            f'PATH=$(printf %s "$PATH" | sed \'s#{wrapper.parent}:##\') exec git "$@"\n'
+        )
+        wrapper.chmod(0o700)
+        path = str(wrapper.parent) + os.pathsep + os.environ["PATH"]
+        with mock.patch.dict(os.environ, PATH=path):
+            self.scan("NO FINDINGS")
+
+    def test_output_path_that_would_split_path_is_rejected(self):
+        self.out = self.base / f"o{os.pathsep}ut"
+        proc = GuardTests.call(self, "--scan-secrets")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"without", proc.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_missing_blob_is_not_a_clean_scan(self):
+        self.leak()
+        blob = subprocess.check_output(
+            ["git", "rev-parse", "HEAD:old.txt"], cwd=self.repo, text=True
+        ).strip()
+        self.remove_leak()
+        (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.scan("UNAVAILABLE")
+
+    def test_partial_clone_is_not_a_clean_scan(self):
+        self.leak()
+        self.remove_leak()
+        self.scan("UNAVAILABLE", self.clone("--filter=blob:none"))
+
+    def test_token_added_only_by_a_merge(self):
+        self.fake = "ghp_" + secrets.token_hex(18)
+        self.merge(self.fake)
+        self.scan("REVIEW")
+
+    def test_clean_merge_has_no_findings(self):
+        self.merge("both")
+        self.scan("NO FINDINGS")
+
+    def test_shallow_clone_is_not_a_clean_scan(self):
+        self.leak()
+        self.remove_leak()
+        self.scan("UNAVAILABLE", self.clone("--depth=1"))
+
+    def test_shallow_clone_still_reports_visible_findings(self):
+        self.leak()
+        self.scan("REVIEW", self.clone("--depth=1"))
