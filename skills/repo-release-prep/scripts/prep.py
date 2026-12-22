@@ -8,16 +8,17 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess as sp
 import sys
 import tempfile
 from urllib.parse import unquote, urlsplit
 
 
-def git(root, *args):
+def git(root, *args, stderr=sp.PIPE):
     return sp.check_output(
         ["git", "-C", root, *args],
-        stderr=sp.PIPE,
+        stderr=stderr,
         env={
             "HOME": str(Path.home()),
             "PATH": os.environ["PATH"],
@@ -133,6 +134,59 @@ def inspect(root, private=False):
     )
 
 
+def history_tips(repo, common):
+    """Return the commits every ref and worktree reaches, and whether all were read."""
+
+    def unreadable(error):
+        raise error
+
+    with tempfile.TemporaryFile() as err:
+        refs = git(repo, "for-each-ref", "--format=%(objectname)", stderr=err)
+        err.seek(0)
+        # Git reports a broken ref only as a warning. Other warnings are harmless.
+        complete = b"warning: ignoring " not in err.read()
+    tips = set(refs.decode().split())
+    # git log --all skips a worktree whose HEAD is broken without saying so.
+    own = git(repo, "rev-parse", "--absolute-git-dir").removesuffix(b"\n")
+    git_dirs = {common, Path(os.fsdecode(own))}
+    linked = common / "worktrees"
+    if os.path.lexists(linked):
+        # Path.is_dir() would hide a permission error.
+        git_dirs |= {d for d in linked.iterdir() if stat.S_ISDIR(d.stat().st_mode)}
+    for git_dir in git_dirs:
+        # Git also skips ref files and folders it cannot open. Raise instead.
+        if (git_dir / "refs").exists():
+            for folder, *names in os.walk(
+                git_dir / "refs", onerror=unreadable, followlinks=True
+            ):
+                for name in sum(names, []):
+                    os.stat(os.path.join(folder, name))
+        head = "--git-dir=" + str(git_dir)
+        try:
+            tip = git(repo, head, "show-ref", "--verify", "--hash", "HEAD")
+            tips.add(tip.decode().strip())
+        except sp.CalledProcessError:
+            try:
+                # An unborn branch has no history to miss.
+                git(repo, head, "symbolic-ref", "-q", "HEAD")
+            except sp.CalledProcessError:
+                complete = False
+    return tips, complete
+
+
+def isolated_git_dir(repo, common, work):
+    """Create an empty Git directory that can only borrow the target's objects."""
+    target = work / "history.git"
+    kind = git(repo, "rev-parse", "--show-object-format").decode().strip()
+    git(work, "init", "-q", "--bare", "--template=", "--object-format=" + kind, target)
+    # The commit graph sits beside the objects and can misstate parents.
+    git(work, "config", "--file", target / "config", "core.commitGraph", "false")
+    # Without the boundary, Git would stop before showing the visible commits.
+    if (common / "shallow").exists():
+        shutil.copyfile(common / "shallow", target / "shallow")
+    return target
+
+
 def secret_scan(repo, work):
     """Ask an installed scanner for one status only. Never retain its output."""
     scanner = shutil.which("gitleaks")
@@ -140,15 +194,25 @@ def secret_scan(repo, work):
         return "UNAVAILABLE"
     config = work / "defaults.toml"
     config.write_text("[extend]\nuseDefault = true\n")
-    # Gitleaks always reads .gitleaksignore from its target, and Git reads
-    # .gitattributes from the working tree or index. Point both at an empty
-    # directory while Git reads history in place. A mirror clone would miss
-    # commits that only a linked worktree's detached HEAD reaches.
+    # Gitleaks always reads .gitleaksignore from its target. Git obeys config,
+    # attributes, grafts and replace refs from its own directory. Give both
+    # empty directories, and pass in the commits to read from the target.
     empty = work / "empty"
     empty.mkdir()
-    git_dir = git(repo, "rev-parse", "--absolute-git-dir")
-    # History below a shallow boundary is absent, so silence proves nothing.
-    complete = git(repo, "rev-parse", "--is-shallow-repository").strip() == b"false"
+    try:
+        common = git(
+            repo, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        ).removesuffix(b"\n")
+        common = Path(os.fsdecode(common))
+        tips, complete = history_tips(repo, common)
+        git_dir = isolated_git_dir(repo, common, work)
+        # History below a shallow boundary is absent, so silence proves nothing.
+        shallow = git(repo, "rev-parse", "--is-shallow-repository").strip()
+        complete = complete and shallow == b"false"
+    except (OSError, sp.CalledProcessError):
+        return "UNAVAILABLE"
+    tips_file = work / "tips"
+    tips_file.write_text("".join(tip + "\n" for tip in sorted(tips)))
     # Gitleaks exits 0 even when its git log dies partway, for example on a
     # missing blob. Give it a git that leaves a marker only if log succeeds.
     log_ok = work / "log-ok"
@@ -157,18 +221,22 @@ def secret_scan(repo, work):
     shim.write_text(
         "#!/bin/sh\n"
         # Restore PATH so a git that is itself a wrapper cannot find this shim.
-        'PATH=$PREP_PATH "$PREP_GIT" "$@" || exit\n'
+        "PATH=$PREP_PATH\n"
         # Gitleaks runs "git -C <target> log ...".
-        '[ "$3" != log ] || : > "$PREP_LOG_OK"\n'
+        '[ "$3" = log ] || exec "$PREP_GIT" "$@"\n'
+        # Gitleaks drops its findings if git log prints any warning. The exit
+        # status alone decides whether the history was read.
+        '"$PREP_GIT" "$@" < "$PREP_TIPS" 2> /dev/null || exit\n'
+        ': > "$PREP_LOG_OK"\n'
     )
     shim.chmod(0o700)
     env = {
-        "GIT_DIR": os.fsdecode(git_dir.removesuffix(b"\n")),
-        "GIT_WORK_TREE": str(empty),
-        "GIT_INDEX_FILE": str(work / "no-index"),
+        "GIT_DIR": str(git_dir),
+        "GIT_OBJECT_DIRECTORY": str(common / "objects"),
         "PATH": str(shim.parent) + os.pathsep + os.environ["PATH"],
         "PREP_GIT": os.path.abspath(shutil.which("git")),
         "PREP_PATH": os.environ["PATH"],
+        "PREP_TIPS": str(tips_file),
         "PREP_LOG_OK": str(log_ok),
         "HOME": str(work),
         "TMPDIR": str(work),
@@ -177,6 +245,7 @@ def secret_scan(repo, work):
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1",
     }
     try:
         rc = sp.run(
@@ -195,8 +264,7 @@ def secret_scan(repo, work):
                 str(work),
                 # git log shows no diff for merges by default. Gitleaks cannot
                 # parse combined diffs, and remerge-diff writes to the target.
-                "--log-opts=--all --no-ext-diff --no-textconv -O/dev/null"
-                " --diff-merges=first-parent",
+                "--log-opts=--stdin --diff-merges=first-parent",
                 str(empty),
             ],
             cwd=work,
