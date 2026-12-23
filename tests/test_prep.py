@@ -54,6 +54,15 @@ class TestPrep(unittest.TestCase):
     def report(self):
         return json.loads((self.out / "report.json").read_text())
 
+    def test_snapshot_ignores_replace_refs(self):
+        (self.repo / "other").write_text("# Replaced\n")
+        self.commit()
+        self.git("replace", "HEAD:README.md", "HEAD:other")
+        self.call()
+        candidate = (self.out / "README.candidate.md").read_text()
+        self.assertIn("# Example", candidate)
+        self.assertNotIn("# Replaced", candidate)
+
     def test_only_committed(self):
         (self.repo / "guide.md").unlink()
         self.assertEqual(self.call(), 0)
