@@ -1,5 +1,6 @@
 """Exercise the real runner with harmless, disposable canaries."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -130,6 +131,54 @@ class GuardTests(unittest.TestCase):
             fake.encode(),
             proc.stdout + proc.stderr + b"".join(p.read_bytes() for p in files),
         )
+
+    def test_scan_starts_from_every_commit_git_can_list(self):
+        spec = importlib.util.spec_from_file_location("prep", SCRIPT)
+        prep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prep)
+
+        def output(repo, *args):
+            return subprocess.check_output(["git", "-C", repo, *args], text=True)
+
+        def change(name):
+            (self.repo / name).touch()
+            self.commit()
+
+        main, linked, moved = self.repo, self.base / "linked", self.base / "moved"
+        for name in ("tagged", "stashed", "detached"):
+            self.git("checkout", "-qb", name)
+            change(name)
+            self.git("checkout", "-q", "-")
+        self.git("tag", "-am", "test", "kept", "tagged")
+        self.git("update-ref", "refs/stash", "stashed")
+        self.git("worktree", "add", "-q", "--detach", str(linked), "detached")
+        self.git("branch", "-qD", "tagged", "stashed", "detached")
+        bare = self.base / "bare.git"
+        self.git("clone", "-q", "--mirror", str(main), str(bare))
+
+        def check(label, repo, commits):
+            with self.subTest(label):
+                common = output(
+                    repo, "rev-parse", "--path-format=absolute", "--git-common-dir"
+                )
+                tips, complete = prep.history_tips(repo, Path(common.strip()))
+                self.assertTrue(complete)
+                expected = set(output(repo, "rev-list", "--all").split())
+                self.assertEqual(len(expected), commits)
+                self.assertEqual(
+                    set(output(repo, "rev-list", *tips).split()), expected
+                )
+
+        check("main", main, 4)
+        check("linked worktree", linked, 4)
+        check("bare", bare, 3)
+        self.git("pack-refs", "--all")
+        self.git("gc", "-q")
+        check("packed", main, 4)
+        (main / ".git/worktrees/linked").rename(moved)
+        (moved / "commondir").write_text(str(main / ".git") + "\n")
+        (linked / ".git").write_text(f"gitdir: {moved}\n")
+        check("moved worktree metadata", linked, 4)
 
 
 @unittest.skipUnless(shutil.which("gitleaks"), "optional Gitleaks")
